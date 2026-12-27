@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>podcast-opml-watcher</title>
+  <rect width="512" height="512" fill="#1f4e5f"/>
+  <rect x="132" y="72" width="128" height="224" rx="64" fill="#ffffff"/>
+  <path d="M84 232 A112 112 0 0 0 308 232 M196 344 V424 M132 424 H260" fill="none" stroke="#8fd3e8" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M256 340 C300 276 420 276 464 340 C420 404 300 404 256 340 Z" fill="#1f4e5f"/>
+  <path d="M276 340 C312 292 408 292 444 340 C408 388 312 388 276 340 Z" fill="#f5b83d"/>
+  <circle cx="360" cy="340" r="26" fill="#1f4e5f"/>
+</svg>

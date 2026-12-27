@@ -1,5 +1,7 @@
 # Podcast OPML Watcher
 
+<img src="assets/logo.png" alt="podcast-opml-watcher icon" width="96">
+
 A companion tool for podcast2md that automatically watches podcast feeds from an OPML file and transcribes new episodes.
 
 ## Overview
