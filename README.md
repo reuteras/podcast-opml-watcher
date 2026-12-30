@@ -129,3 +129,14 @@ For Obsidian users, set `vault_path` in the config file to your vault's path. Th
   "vault_path": "/path/to/your/Obsidian/Vault"
 }
 ```
+
+## Tests
+
+The unit tests need neither network nor podcast2md:
+
+```bash
+uv sync --locked
+uv run python -m unittest discover -s tests -v
+```
+
+Tests marked as expected failures document known bugs.
