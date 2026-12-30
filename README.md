@@ -120,6 +120,8 @@ Podcasts/
 
 The tool maintains a state file (`podcast_watcher_state.json` by default) to track which episodes have been processed. This prevents duplicate downloads and transcriptions.
 
+With `--initial N`, older episodes are saved in the state file as `skipped`, and later checks ignore them. To transcribe one anyway, remove its entry from the state file.
+
 ## Integration with Obsidian
 
 For Obsidian users, set `vault_path` in the config file to your vault's path. The watcher passes it through to podcast2md as `--vault`, so transcripts are written directly into your vault using podcast2md's Obsidian integration (wiki links, references, etc.):
@@ -138,5 +140,3 @@ The unit tests need neither network nor podcast2md:
 uv sync --locked
 uv run python -m unittest discover -s tests -v
 ```
-
-Tests marked as expected failures document known bugs.

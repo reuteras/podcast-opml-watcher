@@ -35,6 +35,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("podcast_watcher")
 
+# Seconds without any data before a download fails
+DOWNLOAD_TIMEOUT = 60
+
 # Default configuration
 DEFAULT_CONFIG = {
     "check_interval": 3600,  # Check feeds every hour by default
@@ -101,6 +104,11 @@ def save_state(state, state_file):
     logger.info(f"Saved state to {state_file}")
 
 
+def get_episode_title(episode):
+    """Get the title of an episode; it is optional in a feed."""
+    return getattr(episode, "title", None) or "Unknown Episode"
+
+
 def get_episode_identifier(episode):
     """Generate a unique identifier for an episode based on its content."""
     # Try to use the episode GUID if available
@@ -108,7 +116,7 @@ def get_episode_identifier(episode):
         return episode.id
 
     # Fall back to title + publication date
-    identifier = f"{episode.title}_{getattr(episode, 'published', '')}"
+    identifier = f"{get_episode_title(episode)}_{getattr(episode, 'published', '')}"
     return hashlib.md5(identifier.encode()).hexdigest()
 
 
@@ -170,7 +178,7 @@ def get_audio_url(episode):
 
         # Fallback to first media URL
         if "url" in episode.media_content[0]:
-            return media.media_content[0]["url"]
+            return episode.media_content[0]["url"]
 
     # Last resort: look for links
     if hasattr(episode, "links"):
@@ -212,11 +220,31 @@ def get_episode_date(episode):
     return datetime.now(UTC)
 
 
+def is_temporary_error(error):
+    """Check if a failed request is worth another try."""
+    if error.response is not None:
+        return error.response.status_code == 429 or error.response.status_code >= 500
+    return isinstance(
+        error,
+        (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ),
+    )
+
+
 def download_episode(episode, temp_dir):
-    """Download an episode to a temporary location."""
+    """
+    Download an episode to a temporary location.
+
+    Returns None if the download can't work, and raises the error if it is
+    worth another try.
+    """
+    title = get_episode_title(episode)
     audio_url = get_audio_url(episode)
     if not audio_url:
-        logger.error(f"No audio URL found for episode: {episode.title}")
+        logger.error(f"No audio URL found for episode: {title}")
         return None
 
     try:
@@ -238,7 +266,7 @@ def download_episode(episode, temp_dir):
                 elif content_type == "audio/ogg":
                     ext = ".ogg"
 
-            file_name = f"{sanitize_filename(episode.title)}{ext}"
+            file_name = f"{sanitize_filename(title)}{ext}"
 
         # Full path to temporary file
         temp_file_path = os.path.join(temp_dir, file_name)
@@ -246,7 +274,9 @@ def download_episode(episode, temp_dir):
         logger.info(f"Downloading {audio_url} to {temp_file_path}")
 
         # Use requests for potentially better error handling
-        with requests.get(audio_url, stream=True) as response:
+        with requests.get(
+            audio_url, stream=True, timeout=DOWNLOAD_TIMEOUT
+        ) as response:
             response.raise_for_status()
             with open(temp_file_path, "wb") as f:
                 f.writelines(response.iter_content(chunk_size=8192))
@@ -254,8 +284,14 @@ def download_episode(episode, temp_dir):
         logger.info(f"Successfully downloaded episode to {temp_file_path}")
         return temp_file_path
 
+    except requests.RequestException as e:
+        if is_temporary_error(e):
+            raise
+        logger.error(f"Error downloading episode {title}: {e!s}")
+        return None
+
     except Exception as e:  # noqa: BLE001 - keep watcher alive despite episode-specific failures
-        logger.error(f"Error downloading episode {episode.title}: {e!s}")
+        logger.error(f"Error downloading episode {title}: {e!s}")
         return None
 
 
@@ -355,6 +391,7 @@ def transcribe_episode(
 def process_episode(feed_info, episode, config, temp_dir, state):
     """Process a single episode: download and transcribe."""
     episode_id = get_episode_identifier(episode)
+    episode_title = get_episode_title(episode)
 
     # Check if this episode has already been processed
     feed_url = feed_info["xml_url"]
@@ -362,11 +399,10 @@ def process_episode(feed_info, episode, config, temp_dir, state):
         feed_url in state["feeds"]
         and episode_id in state["feeds"][feed_url]["processed_episodes"]
     ):
-        logger.info(f"Episode already processed: {episode.title}")
+        logger.info(f"Episode already processed: {episode_title}")
         return False
 
-    # Get episode title and date
-    episode_title = episode.title if hasattr(episode, "title") else "Unknown Episode"
+    # Get episode date
     episode_date = get_episode_date(episode)
 
     # Get episode URL if available
@@ -379,25 +415,27 @@ def process_episode(feed_info, episode, config, temp_dir, state):
     # Download the episode
     for attempt in range(config["max_retry_attempts"]):
         try:
-            audio_file = download_episode(episode, temp_dir)
-            if not audio_file:
-                logger.error(f"Failed to download episode: {episode_title}")
-                return False
+            # A directory of its own: file names in feeds are not unique
+            with tempfile.TemporaryDirectory(dir=temp_dir) as episode_dir:
+                audio_file = download_episode(episode, episode_dir)
+                if not audio_file:
+                    logger.error(f"Failed to download episode: {episode_title}")
+                    return False
 
-            # Transcribe the episode
-            md_file = transcribe_episode(
-                audio_file,
-                podcast_dir,
-                feed_info["title"],
-                episode_title,
-                episode_date,
-                config,
-                episode_url,
-            )
+                # Transcribe the episode
+                md_file = transcribe_episode(
+                    audio_file,
+                    podcast_dir,
+                    feed_info["title"],
+                    episode_title,
+                    episode_date,
+                    config,
+                    episode_url,
+                )
 
-            if not md_file:
-                logger.error(f"Failed to transcribe episode: {episode_title}")
-                return False
+                if not md_file:
+                    logger.error(f"Failed to transcribe episode: {episode_title}")
+                    return False
 
             # Update state to mark this episode as processed
             if feed_url not in state["feeds"]:
@@ -430,6 +468,22 @@ def process_episode(feed_info, episode, config, temp_dir, state):
     return False
 
 
+def skip_episodes(feed_info, episodes, state):
+    """Save episodes in the state as skipped, so later checks ignore them."""
+    feed_state = state["feeds"].setdefault(
+        feed_info["xml_url"], {"title": feed_info["title"], "processed_episodes": {}}
+    )
+    for episode in episodes:
+        feed_state["processed_episodes"].setdefault(
+            get_episode_identifier(episode),
+            {
+                "title": get_episode_title(episode),
+                "date": get_episode_date(episode).isoformat(),
+                "skipped": True,
+            },
+        )
+
+
 def process_feed(feed_info, state, config, initial_limit=None):
     """Process all new episodes from a feed."""
     feed_url = feed_info["xml_url"]
@@ -456,6 +510,7 @@ def process_feed(feed_info, state, config, initial_limit=None):
     if initial_limit and initial_limit.lower() != "all":
         try:
             limit = int(initial_limit)
+            skip_episodes(feed_info, episodes[limit:], state)
             episodes = episodes[:limit]
             logger.info(f"Limited to {limit} most recent episodes for initial run")
         except ValueError:

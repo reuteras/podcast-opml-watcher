@@ -56,8 +56,9 @@ def entry(xml):
 class FakeResponse:
     """A requests response whose body is the URL."""
 
-    def __init__(self, url):
+    def __init__(self, url, status=200):
         self.url = url
+        self.status_code = 404 if "missing" in url else status
 
     def __enter__(self):
         return self
@@ -66,8 +67,8 @@ class FakeResponse:
         pass
 
     def raise_for_status(self):
-        if "missing" in self.url:
-            raise requests.HTTPError("404")
+        if self.status_code >= 400:
+            raise requests.HTTPError(str(self.status_code), response=self)
 
     def iter_content(self, chunk_size):
         yield self.url.encode()
@@ -165,9 +166,7 @@ class TestEpisodeFields(unittest.TestCase):
         )
         self.assertEqual(w.get_audio_url(media), "https://x.example/a.mp3")
 
-    @unittest.expectedFailure
     def test_audio_url_from_media_content_without_type(self):
-        """Bug: the fallback reads media.media_content instead of the episode's."""
         media = entry(
             "<item><title>A</title>"
             '<media:content url="https://x.example/a.mp3"/></item>'
@@ -242,16 +241,29 @@ class TestDownloadEpisode(TempDirTestCase):
         self.assertIsNone(w.download_episode(missing, self.dir))
         self.assertEqual(os.listdir(self.dir), [])
 
-    @unittest.expectedFailure
-    def test_same_file_name_in_two_episodes(self):
-        """Bug: both use one file, so an episode can get the other's audio."""
-        first, second = (
-            w.download_episode(
-                entry(item(n, f"https://cdn.example/{n}/audio.mp3")), self.dir
-            )
-            for n in (1, 2)
-        )
-        self.assertNotEqual(first, second)
+    def test_temporary_errors_are_raised(self):
+        for error in (requests.ConnectionError(), requests.Timeout()):
+            with self.subTest(error=error), self.assertRaises(type(error)):
+                self.get.side_effect = error
+                w.download_episode(entry(item(1)), self.dir)
+        for status in (429, 500, 503):
+            with self.subTest(status=status), self.assertRaises(requests.HTTPError):
+                self.get.side_effect = [FakeResponse("busy", status)]
+                w.download_episode(entry(item(1)), self.dir)
+
+    def test_other_errors_are_not_raised(self):
+        for reply in (
+            FakeResponse("denied", 403),
+            requests.exceptions.InvalidURL(),
+            OSError("disk full"),
+        ):
+            with self.subTest(reply=reply):
+                self.get.side_effect = [reply]
+                self.assertIsNone(w.download_episode(entry(item(1)), self.dir))
+
+    def test_downloads_have_a_timeout(self):
+        w.download_episode(entry(item(1)), self.dir)
+        self.assertGreater(self.get.call_args.kwargs["timeout"], 0)
 
 
 class TestTranscribeEpisode(TempDirTestCase):
@@ -361,20 +373,53 @@ class TestProcessEpisode(ProcessTestCase):
         self.assertTrue(self.process(entry(item(1))))
         self.assertEqual(self.sleep.call_args_list, [mock.call(300)] * 2)
 
-    @unittest.expectedFailure
     def test_failed_downloads_are_retried(self):
-        """Bug: download_episode returns None on errors, and that ends the loop."""
         replies = [requests.ConnectionError(), FakeResponse("audio")]
         self.patch(w.requests, "get", mock.Mock(side_effect=replies))
         self.assertTrue(self.process(entry(item(1))))
+        self.assertEqual(self.sleep.call_count, 1)
 
-    @unittest.expectedFailure
+    def test_retries_end(self):
+        get = self.patch(
+            w.requests, "get", mock.Mock(side_effect=requests.ConnectionError)
+        )
+        self.assertFalse(self.process(entry(item(1))))
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(self.state["feeds"], {})
+
+    def test_missing_files_are_not_retried(self):
+        get = self.patch(
+            w.requests, "get", mock.Mock(return_value=FakeResponse("missing"))
+        )
+        self.assertFalse(self.process(entry(item(1))))
+        self.assertEqual(get.call_count, 1)
+
+    def test_same_file_name_in_two_episodes(self):
+        """Episode 2 is downloaded while episode 1 is being transcribed."""
+        first, second = (
+            entry(item(n, f"https://cdn.example/{n}/audio.mp3")) for n in (1, 2)
+        )
+        audio = {}
+
+        def transcribe(path, _dir, _podcast, title, *_):
+            if title == "Episode 1":
+                self.process(second)
+            audio[title] = Path(path).read_text()
+            return "x.md"
+
+        self.patch(w, "transcribe_episode", transcribe)
+        self.patch(w.requests, "get", lambda url, **_: FakeResponse(url))
+        self.assertTrue(self.process(first))
+        self.assertEqual(audio["Episode 1"], "https://cdn.example/1/audio.mp3")
+        self.assertEqual(audio["Episode 2"], "https://cdn.example/2/audio.mp3")
+        self.assertEqual(os.listdir(self.dir), [])  # temporary files are removed
+
     def test_processed_episode_without_title(self):
-        """Bug: the "already processed" message needs a title."""
         self.patch(w, "download_episode", lambda *_: "a.mp3")
         episode = entry(item(1, title=False))
         self.assertTrue(self.process(episode))
         self.assertFalse(self.process(episode))
+        self.assertEqual(self.transcribed, ["Unknown Episode"])
 
 
 class TestProcessFeed(ProcessTestCase):
@@ -414,11 +459,21 @@ class TestProcessFeed(ProcessTestCase):
         self.assertEqual(self.process(), 2)
         self.assertEqual(sorted(self.processed()), ["id-1", "id-3"])
 
-    @unittest.expectedFailure
     def test_initial_limit_holds_for_later_checks(self):
-        """Bug: the next check transcribes the whole back catalogue."""
-        self.process("1")
+        self.assertEqual(self.process("1"), 1)
         self.assertEqual(self.process(), 0)
+        self.assertTrue(self.processed()["id-1"]["skipped"])
+        self.assertNotIn("skipped", self.processed()["id-3"])
+        self.items.append(item(4))
+        self.assertEqual(self.process(), 1)
+        self.assertEqual(self.transcribed, ["Episode 3", "Episode 4"])
+
+    def test_failure_within_the_initial_limit_is_not_skipped(self):
+        self.patch(w, "download_episode", lambda *_: None)
+        self.assertEqual(self.process("1"), 0)
+        self.patch(w, "download_episode", lambda *_: "a.mp3")
+        self.assertEqual(self.process(), 1)
+        self.assertEqual(self.transcribed, ["Episode 3"])
 
 
 class TestMain(TempDirTestCase):
