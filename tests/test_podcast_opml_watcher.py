@@ -10,6 +10,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 import feedparser
@@ -104,7 +105,7 @@ class TestParseOpml(TempDirTestCase):
 
 
 class TestState(TempDirTestCase):
-    EMPTY = {"feeds": {}, "last_check": None}  # noqa: RUF012
+    EMPTY: ClassVar[dict] = {"feeds": {}, "last_check": None}
 
     def test_save_and_load(self):
         path = os.path.join(self.dir, "new", "state.json")
