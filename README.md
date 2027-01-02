@@ -43,6 +43,10 @@ Or install the package using uv:
 uv pip install git+https://github.com/reuteras/podcast-opml-watcher
 ```
 
+To stay on a [released version](https://github.com/reuteras/podcast-opml-watcher/releases), add its tag to the URL, for example `git+https://github.com/reuteras/podcast-opml-watcher@v0.2.0`.
+
+To hear about new versions, choose **Watch** > **Custom** > **Releases** on GitHub. The changes are also listed in [CHANGELOG.md](CHANGELOG.md).
+
 ## Usage
 
 Watch an OPML file for new podcast episodes:
@@ -140,3 +144,9 @@ The unit tests need neither network nor podcast2md:
 uv sync --locked
 uv run python -m unittest discover -s tests -v
 ```
+
+## Releasing
+
+1. Run `uv version --bump minor` (or `patch`), which updates both `pyproject.toml` and `uv.lock`.
+2. In `CHANGELOG.md`, move the entries under `Unreleased` to a section for the new version, and update the links at the end.
+3. Merge the change to `main`. The `Release` workflow then creates the tag and the GitHub release, with that section as the notes.
